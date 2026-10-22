@@ -1,11 +1,11 @@
 terraform {
 
-  required_version = ">=0.12"
+  required_version = ">=1.9"
 
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~>2.0"
+      version = "~>4.0"
     }
   }
 }
@@ -26,6 +26,9 @@ variable "snId" {
 
 provider "azurerm" {
   features {}
+
+  # required as of azurerm v4
+  subscription_id = "f5e1bf9e-ec79-4fc5-8354-53e2fcc0d99f"
 }
 
 resource "azurerm_public_ip" "pIP" {
@@ -33,7 +36,8 @@ resource "azurerm_public_ip" "pIP" {
   count               = %COUNT%
   location            = var.rgLocation
   resource_group_name = var.rgName
-  allocation_method   = "Dynamic"
+  sku                 = "Standard"
+  allocation_method   = "Static"
 
   # ignore tags since they seem to remove important stuff when I terraform apply
   lifecycle {
@@ -41,6 +45,51 @@ resource "azurerm_public_ip" "pIP" {
       tags,
     ]
   }
+}
+
+# Standard SKU public IPs drop all inbound traffic unless an NSG allows it
+# explicitly. Traffic between the nodes themselves is already covered by
+# Azure's default AllowVnetInBound rule, so only external access is listed here.
+resource "azurerm_network_security_group" "nsg" {
+  name                = "mbuil-terraform-nsg"
+  location            = var.rgLocation
+  resource_group_name = var.rgName
+
+  security_rule {
+    name                       = "SSH"
+    priority                   = 1001
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "KubeAPI"
+    priority                   = 1002
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "6443"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  lifecycle {
+    ignore_changes = [
+      tags,
+    ]
+  }
+}
+
+resource "azurerm_network_interface_security_group_association" "nsgAssoc" {
+  count                     = %COUNT%
+  network_interface_id      = element(azurerm_network_interface.if.*.id, count.index)
+  network_security_group_id = azurerm_network_security_group.nsg.id
 }
 
 resource "azurerm_network_interface" "if" {
@@ -52,7 +101,7 @@ resource "azurerm_network_interface" "if" {
   ip_configuration {
     name                          = "ipConfigurationIPv4"
     subnet_id                     = var.snId
-    private_ip_address_allocation = "dynamic"
+    private_ip_address_allocation = "Dynamic"
     private_ip_address_version    = "IPv4"
     primary                       = true
     public_ip_address_id          = element(azurerm_public_ip.pIP.*.id, count.index)
@@ -61,9 +110,16 @@ resource "azurerm_network_interface" "if" {
   ip_configuration {
     name                          = "ipConfigurationIPv6"
     subnet_id                     = var.snId
-    private_ip_address_allocation = "dynamic"
+    private_ip_address_allocation = "Dynamic"
     private_ip_address_version    = "IPv6"
     primary                       = false
+  }
+
+  # Azure Policy applies cost-allocation tags; don't let terraform strip them
+  lifecycle {
+    ignore_changes = [
+      tags,
+    ]
   }
 }
 
@@ -78,9 +134,9 @@ resource "azurerm_linux_virtual_machine" "myMachine" {
 
   source_image_reference {
     publisher = "canonical"
-    sku       = "22_04-lts-gen2"
+    sku       = "server"
     version   = "latest"
-    offer     = "0001-com-ubuntu-server-jammy"
+    offer     = "ubuntu-24_04-lts"
   }
 
   os_disk {
@@ -97,6 +153,12 @@ resource "azurerm_linux_virtual_machine" "myMachine" {
   # cloud-init executing this script
   custom_data = filebase64(%CLOUDINIT%)
 
+  # Azure Policy applies cost-allocation tags; don't let terraform strip them
+  lifecycle {
+    ignore_changes = [
+      tags,
+    ]
+  }
 }
 
 output "ipAddresses" {

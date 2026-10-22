@@ -30,13 +30,17 @@ case "$cloud_provider" in
       "windows")
         echo "Updating SSH config for Azure Windows setup (Ubuntu controller + Windows node)"
         # Get specific IPs for the Windows scenario
-        ip_addresses[0]=$(terraform output -json | jq -r '.ipAddresses.value[0]') # Assuming controller
-        ip_addresses[1]=$(terraform output -json | jq -r '.ipAddresses.value[1]') # Assuming worker 1 (Windows)
+        # NICs 0 and 1 hold the two Linux VMs, NIC 2 holds the Windows one
+        ip_addresses[0]=$(terraform output -json | jq -r '.ipAddresses.value[0]') # rke2 server
+        ip_addresses[1]=$(terraform output -json | jq -r '.ipAddresses.value[1]') # rke2 linux agent
+        ip_addresses[2]=$(terraform output -json | jq -r '.ipAddresses.value[2]') # rke2 windows agent
         # Handle the specific sed commands for Windows and its controller
-        sed -i "/^Host azure-ubuntu/{n;s/Hostname .*/Hostname ${ip_addresses[0]}/}" ~/.ssh/config
-        sed -i "/^Host azure-windows/{n;s/Hostname .*/Hostname ${ip_addresses[1]}/}" ~/.ssh/config
+        sed -i "/^Host azure-ubuntu$/{n;s/Hostname .*/Hostname ${ip_addresses[0]}/}" ~/.ssh/config
+        sed -i "/^Host azure-ubuntu2$/{n;s/Hostname .*/Hostname ${ip_addresses[1]}/}" ~/.ssh/config
+        sed -i "/^Host azure-windows$/{n;s/Hostname .*/Hostname ${ip_addresses[2]}/}" ~/.ssh/config
         echo "Updated Host azure-ubuntu with ${ip_addresses[0]}"
-        echo "Updated Host azure-windows with ${ip_addresses[1]}"
+        echo "Updated Host azure-ubuntu2 with ${ip_addresses[1]}"
+        echo "Updated Host azure-windows with ${ip_addresses[2]}"
         return 0 # Exit function early as Windows case is special
       ;;
       *)
@@ -130,19 +134,34 @@ fi
 
 terraform apply --auto-approve $tf_var_args
 
+# The output holding the public IPs is named differently in each cloud
+case "$1" in
+  aws)   ip_output="publicIP" ;;
+  azure) ip_output="ipAddresses" ;;
+  *)     echo "Error: unknown cloud provider $1"; exit 1 ;;
+esac
+
 # Wait until all public IPs are assigned before updating SSH config
 echo "Waiting for public IPs to be assigned..."
-while true; do
+attempts=0
+while [ "$attempts" -lt 60 ]; do
   terraform refresh $tf_var_args > /dev/null 2>&1
-  public_ips=$(terraform output -json | jq -r '.publicIP.value[]' 2>/dev/null | grep -v '^$' | wc -l)
-  total_ips=$(terraform output -json | jq -r '.publicIP.value | length' 2>/dev/null)
+  tf_json=$(terraform output -json 2>/dev/null)
+  public_ips=$(echo "$tf_json" | jq -r --arg o "$ip_output" '.[$o].value[]?' | grep -v '^$' | wc -l)
+  total_ips=$(echo "$tf_json" | jq -r --arg o "$ip_output" '.[$o].value | length')
   if [ "$public_ips" -ge "$total_ips" ] && [ "$total_ips" -gt 0 ]; then
     echo "All $total_ips public IPs are ready."
     break
   fi
   echo "  Still waiting... ($public_ips/$total_ips IPs ready)"
+  attempts=$((attempts + 1))
   sleep 5
 done
+
+if [ "$attempts" -ge 60 ]; then
+  echo "Error: timed out waiting for public IPs in output '$ip_output'"
+  exit 1
+fi
 
 # Determine the second argument for changeSshConfig based on the cloud provider and context
 if [ "$1" = "aws" ]; then
@@ -160,7 +179,7 @@ ipv4public1=$(terraform output -json | jq -r '.ipAddresses.value[0]')
 popd
 }
 
-setAwsTemplateDefaults() {
+setAwsKataTemplateDefaults() {
   local tf_file="$1"
   sed -i 's/%KATA_COUNT%/0/g' "$tf_file"
   sed -i 's/%KATA_INSTANCE_TYPE%/t3.large/g' "$tf_file"
@@ -169,7 +188,7 @@ setAwsTemplateDefaults() {
 
 # Function to display usage
 usage() {
-  echo "Usage: $0 --k8s=<rke1|rancher|rancher-prime|k3s|rke2|kata|windows|demo-gpu> [--cni=<canal|calico|cilium|flannel>] [--os=<ubuntu|sles>] [--multus]"
+  echo "Usage: $0 --k8s=<rke1|rancher|rancher-prime|k3s|rke2|kata|windows|demo-gpu|nvidia-gpu-kata> [--cni=<canal|calico|cilium|flannel>] [--os=<ubuntu|sles>] [--multus]"
   echo "  --k8s: Specify the Kubernetes distribution (required)."
   echo "  --cni: Specify the CNI plugin for RKE2 (default: canal)."
   echo "  --os: Specify the OS type (ubuntu or sles) for AWS AMIs (default: ubuntu)."
@@ -277,7 +296,7 @@ case "$K8S_DISTRO" in
   "rancher-aws")
     echo "rancher-aws option"
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
+    setAwsKataTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installK3sAndRancher_${count.index}.sh"/g' aws/aws.tf
     sed -i 's/%COUNT%/2/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
@@ -287,7 +306,7 @@ case "$K8S_DISTRO" in
   "rancher-prime-aws")
     echo "rancher prime option"
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
+    setAwsKataTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installK3sAndRancherPrime_${count.index}.sh"/g' aws/aws.tf
     sed -i 's/%COUNT%/2/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
@@ -297,7 +316,7 @@ case "$K8S_DISTRO" in
   "k3s-aws")
     echo "k3s option"
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
+    setAwsKataTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installK3s_${count.index}.sh"/g' aws/aws.tf
     sed -i 's/%COUNT%/3/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
@@ -306,7 +325,7 @@ case "$K8S_DISTRO" in
   "k3s-ipv6")
     echo "k3s-ipv6 option"
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
+    setAwsKataTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installK3snoDS.sh"/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
     applyTerraform aws "" "spain.tfvars"
@@ -329,7 +348,7 @@ case "$K8S_DISTRO" in
     fi
     sed -i "s/cni: .*/cni: ${current_cni_setting}/g" cloud-init-scripts\/installRKE2_0.sh
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
+    setAwsKataTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installRKE2_${count.index}.sh"/g' aws/aws.tf
     sed -i 's/%COUNT%/2/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf # Use the determined AMI_ID_AWS
@@ -337,6 +356,8 @@ case "$K8S_DISTRO" in
   ;;
   "kata")
     echo "kata option with cni plugin $CNI_PLUGIN and nested virtualization VM"
+    echo "You get two regular nodes and one Kata node by default."
+    echo "In the UI, shut down the image and then Actions>Instance Settings>Change CPU options, enable Nested virtualization"
     case "$CNI_PLUGIN" in
       "canal"|"calico"|"cilium"|"flannel")
         # Valid CNI plugin
@@ -353,7 +374,6 @@ case "$K8S_DISTRO" in
     fi
     sed -i "s/cni: .*/cni: ${current_cni_setting}/g" cloud-init-scripts\/installRKE2_0.sh
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installRKE2_${count.index}.sh"/g' aws/aws.tf
     sed -i 's/%COUNT%/2/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
@@ -365,7 +385,7 @@ case "$K8S_DISTRO" in
   "rke2-ha")
     echo "rke2 in HA mode"
     cp aws/template/aws.tf.template aws/aws.tf
-    setAwsTemplateDefaults aws/aws.tf
+    setAwsKataTemplateDefaults aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installRKE2HA_${count.index}.sh"/g' aws/aws.tf
     sed -i 's/%COUNT%/5/g' aws/aws.tf
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
@@ -375,7 +395,17 @@ case "$K8S_DISTRO" in
     echo "demo-gpu"
     cp aws/template/aws-demo.tf.template aws/aws.tf
     AMI_ID_AWS="ami-0d2945b6b30408829" # SLES16 SP0 in AWS Ireland
+    # AMI_ID_AWS="ami-06468be052a4195a6" # Ubuntu 26.04
     OS_TYPE="sles"
+    sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
+    sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installRKE2_${count.index}.sh"/g' aws/aws.tf
+    applyTerraform aws "" "demo-ireland.tfvars"
+  ;;
+  "nvidia-gpu-kata")
+    echo "nvidia-gpu-kata: demo-gpu template with a g4dn.metal Kata node"
+    cp aws/template/aws-nvidia-gpu-kata.tf.template aws/aws.tf
+    AMI_ID_AWS="ami-06468be052a4195a6" # Ubuntu 26.04
+    OS_TYPE="ubuntu"
     sed -i "s|%AMI%|$AMI_ID_AWS|g" aws/aws.tf
     sed -i 's/%CLOUDINIT%/"..\/cloud-init-scripts\/installRKE2_${count.index}.sh"/g' aws/aws.tf
     applyTerraform aws "" "demo-ireland.tfvars"
